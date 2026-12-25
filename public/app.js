@@ -1666,10 +1666,8 @@ async function addCourse(url, { button = addBtn, errorTarget = addError, open = 
   }
   try {
     const source = /^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(url) ? 'https://' + url : url;
-    const res = await fetch('/api/playlist?url=' + encodeURIComponent(source));
-    const data = await res.json();
+    const data = await api('/api/playlist?url=' + encodeURIComponent(source));
     if (generation !== sessionGeneration) return;
-    if (!res.ok) throw new Error(data.error || 'Could not load that video or playlist.');
     const existing = courses[data.id];
     courses[data.id] = {
       id: data.id,
@@ -4036,9 +4034,7 @@ async function loadVideoExtras(videoId) {
   try {
     let ex = extrasCache.get(videoId);
     if (!ex) {
-      const res = await fetch('/api/video/' + encodeURIComponent(videoId));
-      if (!res.ok) return;
-      ex = await res.json();
+      ex = await api('/api/video/' + encodeURIComponent(videoId));
       extrasCache.set(videoId, ex);
     }
     if (curVideo()?.id !== videoId) return; // user moved on — stale response
@@ -4135,9 +4131,7 @@ async function syncCourse({ silent = false } = {}) {
   sideRefreshBtn.disabled = true;
   sideRefreshBtn.classList.add('spin');
   try {
-    const res = await fetch('/api/playlist?url=' + encodeURIComponent(c.id));
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Refresh failed.');
+    const data = await api('/api/playlist?url=' + encodeURIComponent(c.id));
     const oldIds = new Set(c.videos.map((v) => v.id));
     const newIds = new Set(data.videos.map((v) => v.id));
     const added = data.videos.filter((v) => !oldIds.has(v.id)).length;

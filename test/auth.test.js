@@ -2917,6 +2917,51 @@ test('playlist requests are deadline-bound, refuse redirects and cap response si
   assert.equal((await rejected.json()).error, 'YouTube metadata is too large.');
 });
 
+test('Playlist import, refresh and video details return an expired session to sign-in and surface YouTube limits', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+  const slice = (start, end) => { const begin = source.indexOf(start); return source.slice(begin, source.indexOf(end, begin)); };
+  let response;
+  let signIns = 0;
+  const toasts = [];
+  const button = { disabled: false, textContent: '' };
+  const errorTarget = { textContent: '', isConnected: true, classList: { add() {}, remove() {} } };
+  const context = vm.createContext({
+    fetch: async () => response, queueMicrotask, authUser: { id: 5 }, sessionGeneration: 1,
+    showAuth() { signIns++; }, toast(message) { toasts.push(message); },
+    pendingCourseImports: new Set(), addBtn: {}, courses: {}, updateDiscoveryControls() {}, updateSearchLibraryState() {},
+    current: { course: { id: 'PLexample123', title: 'Course', videos: [] } },
+    sideRefreshBtn: { disabled: false, classList: { add() {}, remove() {} } },
+    videoExtras: null, extrasCache: new Map(), renderExtras() {}, curVideo: () => null, button, errorTarget,
+  });
+  vm.runInContext([
+    slice('async function api(', '/* icon injection */'),
+    slice('async function addCourse(', '/* ================= workspace'),
+    slice('async function loadVideoExtras(', 'function renderExtras()'),
+    slice('async function syncCourse(', '/* ================= captions'),
+  ].join('\n'), context);
+  const reply = (status, body, headers = {}) => ({ ok: false, status, json: async () => body, headers: { get: name => headers[name.toLowerCase()] ?? null } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+
+  response = reply(401, { error: 'Sign in to continue.', code: 'UNAUTHENTICATED' });
+  for (const call of ["addCourse('PLexample123', { button, errorTarget, open: false })", 'syncCourse({ silent: true })', "loadVideoExtras('abcdefghijk')"]) {
+    signIns = 0;
+    await vm.runInContext(call, context);
+    await settle();
+    assert.equal(signIns, 1, call);
+  }
+
+  response = reply(429, { code: 'RATE_LIMITED', error: 'Too many YouTube requests. Try again in 30 seconds.' }, { 'retry-after': '30' });
+  signIns = 0;
+  await vm.runInContext("addCourse('PLexample123', { button, errorTarget, open: false })", context);
+  await vm.runInContext('syncCourse()', context);
+  await settle();
+  assert.equal(signIns, 0);
+  assert.equal(errorTarget.textContent, 'Too many YouTube requests. Try again in 30 seconds.');
+  assert.deepEqual(toasts, ['Too many YouTube requests. Try again in 30 seconds.']);
+  assert.equal(button.disabled, false);
+  assert.equal(context.pendingCourseImports.size, 0);
+});
+
 test('Secure cookies require a trusted HTTPS proxy and HTTP remains confined to approved loopback deployments', async context => {
   const { store, request, origin, verify } = await httpFixture(context, { TRUST_PROXY: 'loopback' });
   const headers = { Origin: origin.replace('http:', 'https:'), 'X-Forwarded-Proto': 'https' };
