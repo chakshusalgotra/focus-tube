@@ -899,7 +899,7 @@ function downloadFixture() {
   return module.exports;
 }
 
-async function httpFixture(context, environment = {}, suppliedServices) {
+async function httpFixture(context, environment = {}, suppliedServices, globals = {}) {
   const store = memoryStore(context);
   const emails = [];
   const services = suppliedServices || { emailConfigured: true, captchaSiteKey: null,
@@ -911,7 +911,7 @@ async function httpFixture(context, environment = {}, suppliedServices) {
   const module = { exports: {} };
   const source = fs.readFileSync(path.join(root, 'server.js'), 'utf8').split('const cleanupTimer =')[0];
   vm.runInNewContext(source + '\nmodule.exports = app;', {
-    module, console, URL, Buffer, __dirname: root, process: { env: { PORT: String(server.address().port), LOG_LEVEL: 'silent', APP_ENV: 'test', ...environment,
+    ...globals, module, console, URL, Buffer, __dirname: root, process: { env: { PORT: String(server.address().port), LOG_LEVEL: 'silent', APP_ENV: 'test', ...environment,
       ...(environment.TRUST_PROXY ? { AUTH_PUBLIC_ORIGINS: origin.replace('http:', 'https:') } : {}) } },
     require(name) {
       if (name === './db') return store;
@@ -2824,10 +2824,142 @@ test('session expiry, lifecycle changes, logout errors, and guest isolation are 
   const guestHeaders = { Cookie: `ft_session=${token}` };
   assert.equal((await request('/api/auth/me', { headers: guestHeaders })).status, 200);
   assert.equal((await request('/api/export', { headers: guestHeaders })).status, 200);
-  for (const endpoint of ['/api/data', '/api/notebooks', '/api/stats/summary', '/api/search?q=test', '/api/downloads/current']) assert.equal((await request(endpoint, { headers: guestHeaders })).status, 403, endpoint);
+  for (const endpoint of ['/api/data', '/api/notebooks', '/api/stats/summary', '/api/search?q=test', '/api/playlist?url=PLexample123', '/api/video/abcdefghijk', '/api/downloads/current']) assert.equal((await request(endpoint, { headers: guestHeaders })).status, 403, endpoint);
   assert.equal((await request('/api/auth/upgrade', { method: 'POST', headers: guestHeaders, body: {} })).status, 400);
   store.db.prepare("UPDATE users SET account_state = 'disabled' WHERE id = ?").run(guest.id);
   assert.equal((await request('/api/export', { headers: guestHeaders })).status, 401);
+});
+
+function memberHeaders(store, username) {
+  const user = store.createUser({ username });
+  const token = crypto.randomBytes(32).toString('base64url');
+  store.createSession(digest(token), user.id, new Date(Date.now() + 86400000).toISOString());
+  return { Cookie: `ft_session=${token}` };
+}
+
+test('YouTube proxy routes require a member session before any outbound request', async context => {
+  let outbound = 0;
+  const { request } = await httpFixture(context, {}, undefined, { fetch: async () => { outbound++; throw new Error('No network in tests.'); } });
+  for (const endpoint of ['/api/search?q=python', '/api/playlist?url=PLexample123', '/api/video/abcdefghijk']) {
+    const response = await request(endpoint);
+    assert.equal(response.status, 401, endpoint);
+    assert.equal((await response.json()).code, 'UNAUTHENTICATED');
+  }
+  assert.equal(outbound, 0);
+});
+
+test('YouTube routes share per-member and per-source budgets with Retry-After', async context => {
+  const { store, request } = await httpFixture(context, { YOUTUBE_REQUESTS_PER_MINUTE: '2', YOUTUBE_SOURCE_REQUESTS_PER_MINUTE: '3' });
+  const first = memberHeaders(store, 'first_member');
+  const second = memberHeaders(store, 'second_member');
+  // Invalid input is rejected after the budget is reserved, so no request leaves the process.
+  assert.equal((await request('/api/search?q=', { headers: first })).status, 400);
+  assert.equal((await request('/api/playlist?url=not-a-link', { headers: first })).status, 400);
+  const memberLimited = await request('/api/video/bad', { headers: first });
+  assert.equal(memberLimited.status, 429);
+  assert.ok(Number(memberLimited.headers.get('retry-after')) > 0);
+  assert.equal((await memberLimited.json()).code, 'RATE_LIMITED');
+  assert.equal((await request('/api/search?q=', { headers: second })).status, 400);
+  const sourceLimited = await request('/api/search?q=', { headers: second });
+  assert.equal(sourceLimited.status, 429, 'a second member from the same source shares the source budget');
+  assert.ok(Number(sourceLimited.headers.get('retry-after')) > 0);
+});
+
+test('YouTube budget settings reject invalid values at startup', async context => {
+  for (const value of ['0', '-1', '1.5', 'many', '10001']) {
+    await assert.rejects(httpFixture(context, { YOUTUBE_REQUESTS_PER_MINUTE: value }), /YOUTUBE_REQUESTS_PER_MINUTE must be an integer/);
+  }
+});
+
+test('video details are cached across members without spending YouTube budget', async context => {
+  let outbound = 0;
+  const player = { videoDetails: { videoId: 'abcdefghijk', title: 'Cached lesson', author: 'Teacher', lengthSeconds: '600', shortDescription: '0:00 Intro\n1:00 Next' } };
+  const fetch = async () => { outbound++; return new Response(`<script>var ytInitialPlayerResponse = ${JSON.stringify(player)};</script>`); };
+  const { store, request } = await httpFixture(context, { YOUTUBE_REQUESTS_PER_MINUTE: '1' }, undefined, { fetch, AbortSignal });
+  const first = memberHeaders(store, 'first_member');
+  const response = await request('/api/video/abcdefghijk', { headers: first });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).title, 'Cached lesson');
+  for (const headers of [first, memberHeaders(store, 'second_member')]) {
+    const cached = await request('/api/video/abcdefghijk', { headers });
+    assert.equal(cached.status, 200);
+    assert.equal((await cached.json()).chapters.length, 2);
+  }
+  assert.equal(outbound, 1);
+  assert.equal((await request('/api/video/bcdefghijkl', { headers: first })).status, 429);
+  assert.equal(outbound, 1);
+});
+
+test('playlist requests are deadline-bound, refuse redirects and cap response size', async context => {
+  const item = (videoId, title) => ({ playlistVideoRenderer: { videoId, title: { simpleText: title }, lengthSeconds: '60' } });
+  const data = { contents: [item('abcdefghijk', 'First'), { continuationCommand: { token: 'next' } }] };
+  const page = `<script>var ytInitialData = ${JSON.stringify(data)};</script>"INNERTUBE_API_KEY":"key"`;
+  const calls = [];
+  let oversized = false;
+  const fetch = async (url, options) => {
+    calls.push(options);
+    if (oversized) return new Response('x', { headers: { 'content-length': String(9 * 1024 * 1024) } });
+    return new Response(String(url).includes('/browse') ? JSON.stringify({ items: [item('bcdefghijkl', 'Second')] }) : page);
+  };
+  const { store, request } = await httpFixture(context, {}, undefined, { fetch, AbortSignal });
+  const headers = memberHeaders(store, 'first_member');
+  const response = await request('/api/playlist?url=PLexample123', { headers });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).videos.length, 2);
+  assert.equal(calls.length, 2);
+  for (const options of calls) {
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.signal, calls[0].signal, 'one deadline covers every page');
+  }
+  oversized = true;
+  const rejected = await request('/api/playlist?url=PLexample123', { headers });
+  assert.equal(rejected.status, 502);
+  assert.equal((await rejected.json()).error, 'YouTube metadata is too large.');
+});
+
+test('Playlist import, refresh and video details return an expired session to sign-in and surface YouTube limits', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+  const slice = (start, end) => { const begin = source.indexOf(start); return source.slice(begin, source.indexOf(end, begin)); };
+  let response;
+  let signIns = 0;
+  const toasts = [];
+  const button = { disabled: false, textContent: '' };
+  const errorTarget = { textContent: '', isConnected: true, classList: { add() {}, remove() {} } };
+  const context = vm.createContext({
+    fetch: async () => response, queueMicrotask, authUser: { id: 5 }, sessionGeneration: 1,
+    showAuth() { signIns++; }, toast(message) { toasts.push(message); },
+    pendingCourseImports: new Set(), addBtn: {}, courses: {}, updateDiscoveryControls() {}, updateSearchLibraryState() {},
+    current: { course: { id: 'PLexample123', title: 'Course', videos: [] } },
+    sideRefreshBtn: { disabled: false, classList: { add() {}, remove() {} } },
+    videoExtras: null, extrasCache: new Map(), renderExtras() {}, curVideo: () => null, button, errorTarget,
+  });
+  vm.runInContext([
+    slice('async function api(', '/* icon injection */'),
+    slice('async function addCourse(', '/* ================= workspace'),
+    slice('async function loadVideoExtras(', 'function renderExtras()'),
+    slice('async function syncCourse(', '/* ================= captions'),
+  ].join('\n'), context);
+  const reply = (status, body, headers = {}) => ({ ok: false, status, json: async () => body, headers: { get: name => headers[name.toLowerCase()] ?? null } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+
+  response = reply(401, { error: 'Sign in to continue.', code: 'UNAUTHENTICATED' });
+  for (const call of ["addCourse('PLexample123', { button, errorTarget, open: false })", 'syncCourse({ silent: true })', "loadVideoExtras('abcdefghijk')"]) {
+    signIns = 0;
+    await vm.runInContext(call, context);
+    await settle();
+    assert.equal(signIns, 1, call);
+  }
+
+  response = reply(429, { code: 'RATE_LIMITED', error: 'Too many YouTube requests. Try again in 30 seconds.' }, { 'retry-after': '30' });
+  signIns = 0;
+  await vm.runInContext("addCourse('PLexample123', { button, errorTarget, open: false })", context);
+  await vm.runInContext('syncCourse()', context);
+  await settle();
+  assert.equal(signIns, 0);
+  assert.equal(errorTarget.textContent, 'Too many YouTube requests. Try again in 30 seconds.');
+  assert.deepEqual(toasts, ['Too many YouTube requests. Try again in 30 seconds.']);
+  assert.equal(button.disabled, false);
+  assert.equal(context.pendingCourseImports.size, 0);
 });
 
 test('Secure cookies require a trusted HTTPS proxy and HTTP remains confined to approved loopback deployments', async context => {

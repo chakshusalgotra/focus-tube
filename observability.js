@@ -14,7 +14,7 @@ const routerPrefixes = new Set(['', '/api/auth', '/api/invites', '/api/downloads
 const assets = new Set(['/', '/index.html', '/policies.html', '/feedback.html', '/feedback.js', '/app.js', '/styles.css', '/auth-entry.js', '/theme.js', '/notebooks.js', '/notebook-model.js', '/notebook-editor.js',
   '/video-chat.js', '/video-chat-admin.js', '/analytics.js', '/extension-connect.js', '/invitations.js']);
 const operations = new Set(['login', 'register', 'upgrade', 'logout', 'email', 'profile', 'password', 'verification', 'invite', 'sqlite', 'smtp', 'captcha', 'health', 'startup', 'shutdown', 'application', 'download', 'feedback',
-  'chat_cache', 'chat_cache_exact', 'chat_cache_semantic', 'chat_embedding', 'chat_generation']);
+  'chat_cache', 'chat_cache_exact', 'chat_cache_semantic', 'chat_embedding', 'chat_generation', 'youtube']);
 const outcomes = new Set(['success', 'rejected', 'unavailable', 'failed', 'busy', 'accepted', 'limited']);
 
 function requestRoute(req) {

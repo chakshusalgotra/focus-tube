@@ -15,6 +15,7 @@ const { validateChatBackup } = require('./video-chat-store');
 const { createExtension } = require('./extension');
 const { createObservability } = require('./observability');
 const { createAnalytics } = require('./analytics');
+const { createRateLimiter, budgetLimit } = require('./rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -442,7 +443,11 @@ function playlistMeta(data, html) {
 
 async function fetchPlaylist(playlistId) {
   const pageUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=en`;
+  // One deadline covers the page and every continuation, so a slow playlist cannot hold the request open.
+  const signal = AbortSignal.timeout(60_000);
   const res = await fetch(pageUrl, {
+    signal,
+    redirect: 'error',
     headers: {
       'user-agent': UA,
       'accept-language': 'en-US,en;q=0.9',
@@ -450,8 +455,7 @@ async function fetchPlaylist(playlistId) {
     },
   });
   if (res.status === 404) throw new HttpError(404, 'Playlist not found. Is it public?');
-  if (!res.ok) throw new HttpError(502, `YouTube responded with status ${res.status}.`);
-  const html = await res.text();
+  const html = await readVideoResponse(res, signal);
 
   const data =
     extractJson(html, 'var ytInitialData = ') || extractJson(html, 'window["ytInitialData"] = ');
@@ -478,6 +482,8 @@ async function fetchPlaylist(playlistId) {
         `https://www.youtube.com/youtubei/v1/browse?key=${apiKey}&prettyPrint=false`,
         {
           method: 'POST',
+          signal,
+          redirect: 'error',
           headers: { 'content-type': 'application/json', 'user-agent': UA },
           body: JSON.stringify({
             context: { client: { clientName: 'WEB', clientVersion, hl: 'en' } },
@@ -486,7 +492,7 @@ async function fetchPlaylist(playlistId) {
         }
       );
       if (!contRes.ok) continue;
-      const contData = await contRes.json();
+      const contData = JSON.parse(await readVideoResponse(contRes, signal));
       const before = all.length;
       collectVideos(contData, all);
       if (all.length > before) {
@@ -902,7 +908,48 @@ app.put('/api/profile/download-quality', auth.requireAuth, (req, res) => {
   res.json({ user: store.publicUser(user) });
 });
 
-app.get('/api/search', auth.requireAuth, async (req, res) => {
+/* ================= YouTube request budgets ================= */
+// Search, playlist and video routes each make outbound requests to YouTube, so they share
+// one per-member budget and one per-source budget. Without them, any caller could use this
+// server to fetch YouTube pages in bulk and get its address throttled or blocked.
+const youtubeLimiter = createRateLimiter({ windowMs: 60_000 });
+const youtubeMemberLimit = budgetLimit(process.env, 'YOUTUBE_REQUESTS_PER_MINUTE', 60);
+const youtubeSourceLimit = budgetLimit(process.env, 'YOUTUBE_SOURCE_REQUESTS_PER_MINUTE', 120);
+
+function youtubeBudget(req, res, next) {
+  const retryAfter = youtubeLimiter.reserve([
+    { key: `member:${req.user.id}`, limit: youtubeMemberLimit },
+    { key: `source:${req.ip}`, limit: youtubeSourceLimit },
+  ]);
+  if (!retryAfter) return next();
+  monitoring.observe('youtube', 'limited');
+  res.status(429).set('Retry-After', String(retryAfter)).json({
+    code: 'RATE_LIMITED',
+    error: `Too many YouTube requests. Try again in ${retryAfter} second${retryAfter === 1 ? '' : 's'}.`,
+  });
+}
+
+// Descriptions and chapters rarely change, so recently fetched video details are reused
+// across members. Playlists are not cached: a manual refresh must see newly added videos.
+const VIDEO_DETAILS_TTL_MS = 10 * 60_000;
+const VIDEO_DETAILS_MAX = 500;
+const videoDetailsCache = new Map();
+
+function cachedVideoDetails(id) {
+  const entry = videoDetailsCache.get(id);
+  if (!entry) return null;
+  if (entry.expiresAt > Date.now()) return entry.details;
+  videoDetailsCache.delete(id);
+  return null;
+}
+
+function cacheVideoDetails(id, details) {
+  videoDetailsCache.delete(id);
+  if (videoDetailsCache.size >= VIDEO_DETAILS_MAX) videoDetailsCache.delete(videoDetailsCache.keys().next().value);
+  videoDetailsCache.set(id, { details, expiresAt: Date.now() + VIDEO_DETAILS_TTL_MS });
+}
+
+app.get('/api/search', auth.requireAuth, youtubeBudget, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
     const request = createSearchRequest(req.query.q, req.query.type);
@@ -932,7 +979,7 @@ app.get('/api/search', auth.requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/playlist', async (req, res) => {
+app.get('/api/playlist', auth.requireAuth, youtubeBudget, async (req, res) => {
   try {
     const target = extractTarget(req.query.url);
     if (!target) {
@@ -960,7 +1007,11 @@ app.get('/api/playlist', async (req, res) => {
   }
 });
 
-app.get('/api/video/:id', async (req, res) => {
+app.get('/api/video/:id', auth.requireAuth, (req, res, next) => {
+  const details = VIDEO_ID_RE.test(req.params.id) && cachedVideoDetails(req.params.id);
+  if (details) return res.json(details);
+  next();
+}, youtubeBudget, async (req, res) => {
   try {
     const id = req.params.id;
     if (!VIDEO_ID_RE.test(id)) throw new HttpError(400, 'Bad video id.');
@@ -975,14 +1026,16 @@ app.get('/api/video/:id', async (req, res) => {
     const durationSeconds = Number(vd?.lengthSeconds || 0);
     let chapters = parseChaptersFromData(data);
     if (!chapters.length) chapters = parseChaptersFromDescription(description, durationSeconds);
-    res.json({
+    const details = {
       id,
       title: vd?.title || '',
       author: vd?.author || '',
       durationSeconds,
       description,
       chapters,
-    });
+    };
+    if (vd) cacheVideoDetails(id, details);
+    res.json(details);
   } catch (err) {
     const status = err.status || 500;
     monitoring.reportError(err);

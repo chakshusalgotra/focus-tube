@@ -598,6 +598,8 @@ FocusTube is intentionally bound to loopback by default.
 | `AUTH_PUBLIC_ORIGINS` | native loopback origins for `PORT` | Comma-separated exact approved origins, including scheme and port, without a trailing slash. HTTPS origins must match a trusted TLS/proxy request. |
 | `AUTH_ALLOW_LOOPBACK_HTTP` | off; native loopback binding is allowed | Set to `1` only for an approved loopback-published container. Local Compose sets this explicitly. It never permits an HTTP origin with a non-loopback hostname. |
 | `AUTH_SESSION_DAYS` | `30` | Absolute session lifetime, integer 1-365 days. Activity does not extend it. |
+| `YOUTUBE_REQUESTS_PER_MINUTE` | `60` | Search, playlist and video requests per member per minute, integer 1-10,000. Kept in memory; a restart resets the window. |
+| `YOUTUBE_SOURCE_REQUESTS_PER_MINUTE` | `120` | The same requests per client address per minute, across members, integer 1-10,000. Behind a proxy, set `TRUST_PROXY` so the real client address is used. |
 | `SMTP_HOST`, `SMTP_FROM` | unset | Mail server and authorized sender address; both required for verification delivery. |
 | `SMTP_PORT`, `SMTP_SECURE` | `587`, `0` | Mandatory STARTTLS, or port 465/direct TLS with `SMTP_SECURE=1`. |
 | `SMTP_USER`, `SMTP_PASSWORD` | unset | SMTP credentials; configure both together when required by the provider. |
@@ -741,13 +743,15 @@ The consolidated [HTTP API reference](docs/api.md) covers all current route fami
 
 `GET` and `PUT /api/data` require `X-Profile-Account` with the current authenticated member ID. Missing or mismatched bindings return `409 SESSION_CHANGED`; ordinary revision conflicts remain separate. Reload old tabs after an upgrade. Invitation responses echo the verified `X-Invite-Account`, and notebook/chat requests reject mismatched account bindings.
 
-### Public metadata
+### Health and YouTube metadata
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Report process and SQLite readiness for health checks. |
-| `GET` | `/api/playlist?url=...` | Resolve a playlist, playlist ID, or single video into a course. |
-| `GET` | `/api/video/:id` | Fetch a video's description, duration, and chapter markers. |
+| `GET` | `/api/playlist?url=...` | Member; resolve a playlist, playlist ID, or single video into a course. |
+| `GET` | `/api/video/:id` | Member; fetch a video's description, duration, and chapter markers. |
+
+Search, playlist and video requests share one budget per member and one per source address, because each makes outbound requests to YouTube. Exceeding either returns 429 with `Retry-After` and `code: "RATE_LIMITED"`. Video details are reused across members for 10 minutes without spending budget; playlists are always fetched fresh.
 
 ### Authentication
 

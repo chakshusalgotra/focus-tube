@@ -25,11 +25,11 @@ Reviewed **2026-09-28** against the current working tree. This is a route and co
 | Method | Path | Access and result |
 | --- | --- | --- |
 | GET | `/api/health` | Allowed host; process/database readiness, `status`, `database`, `uptimeSeconds` |
-| GET | `/api/playlist?url=...` | Public metadata under approved API origin; resolves a supported playlist/video into course metadata |
-| GET | `/api/video/:id` | Public metadata; description, duration and chapters for an 11-character video ID |
+| GET | `/api/playlist?url=...` | Member; resolves a supported playlist/video into course metadata |
+| GET | `/api/video/:id` | Member; description, duration and chapters for an 11-character video ID. Successful results are cached for 10 minutes and served without spending budget |
 | GET | `/api/search?q=...&type=...` | Member; 1-200 character query, `all|video|playlist|course`, at most 24 results |
 
-Search may return 502/504 for upstream failures and has a 15-second upstream timeout. Metadata GET does not itself create a library record. The browser persists selected courses through `/api/data`; capture has its own additive endpoint. Details: [youtube-search.md](youtube-search.md).
+These three routes share a YouTube budget: `YOUTUBE_REQUESTS_PER_MINUTE` per member (default 60) and `YOUTUBE_SOURCE_REQUESTS_PER_MINUTE` per client address (default 120). Over budget returns 429 `{code:"RATE_LIMITED",error}` with `Retry-After` seconds; anonymous callers get 401 and guests 403 before any outbound request. Search may return 502/504 for upstream failures and has a 15-second upstream timeout. Metadata GET does not itself create a library record. The browser persists selected courses through `/api/data`; capture has its own additive endpoint. Details: [youtube-search.md](youtube-search.md).
 
 ## Authentication
 
